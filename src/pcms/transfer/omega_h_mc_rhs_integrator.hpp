@@ -64,6 +64,7 @@ private:
   OmegaHMonteCarloRHSIntegrator(detail::OmegaHScalarSpace target,
                                 int samples_per_element, uint64_t seed);
 
+  MPI_Comm comm_ = MPI_COMM_NULL; // the target mesh's; vec_ lives on it
   Vec vec_ = nullptr;
   std::shared_ptr<const omega_h::OmegaHGeometry> geometry_;
   Kokkos::View<LO*, DeviceMemorySpace> elements_; // target element per sample

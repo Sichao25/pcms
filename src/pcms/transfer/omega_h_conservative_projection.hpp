@@ -14,6 +14,7 @@ namespace pcms::transfer
 
 class GalerkinProjectionSolver;
 class OmegaHIntersectionRHSIntegrator;
+struct PetscDofNumbering;
 
 // Conservative Galerkin projection between Omega_h order-1 Lagrange spaces.
 //
@@ -54,6 +55,7 @@ private:
   std::unique_ptr<OmegaHIntersectionRHSIntegrator> rhs_integrator_;
   std::unique_ptr<PointEvaluator<Real>> evaluator_;
   std::unique_ptr<GalerkinProjectionSolver> solver_;
+  std::unique_ptr<PetscDofNumbering> numbering_;
   mutable Kokkos::View<Real**, DeviceMemorySpace> target_values_;
 };
 

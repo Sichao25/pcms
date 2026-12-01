@@ -11,8 +11,9 @@ namespace pcms::transfer
 
 static Omega_h::Reals vecToOmegaHReals(Vec vec)
 {
+  // The rows this rank owns, in row order.
   PetscInt n = 0;
-  PetscErrorCode ierr = VecGetSize(vec, &n);
+  PetscErrorCode ierr = VecGetLocalSize(vec, &n);
   CHKERRABORT(PETSC_COMM_SELF, ierr);
 
   const PetscScalar* array = nullptr;
@@ -41,39 +42,38 @@ GalerkinProjectionSolver::GalerkinProjectionSolver(
 {
   Mat A = mass_integrator.GetMatrix();
 
-  PetscInt m = 0, n = 0;
-  PetscErrorCode ierr = MatGetSize(A, &m, &n);
+  PetscErrorCode ierr =
+    PetscObjectGetComm(reinterpret_cast<PetscObject>(A), &comm_);
   CHKERRABORT(PETSC_COMM_SELF, ierr);
-  nverts_ = m;
 
   const std::size_t num_pts =
     rhs_integrator_->GetIntegrationPoints().GetValues().extent(0);
   sampled_values_ =
     Kokkos::View<Real**, DeviceMemorySpace>("rhs_sampled", num_pts, 1);
 
-  ierr = KSPCreate(PETSC_COMM_SELF, &ksp_);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  ierr = KSPCreate(comm_, &ksp_);
+  CHKERRABORT(comm_, ierr);
   ierr = KSPSetOperators(ksp_, A, A);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
   if (mass_integrator.IsDiagonal()) {
     // Jacobi preconditioning applies inv(diag(A))
     // with preonly this is the true inverse
     ierr = KSPSetType(ksp_, KSPPREONLY);
-    CHKERRABORT(PETSC_COMM_SELF, ierr);
+    CHKERRABORT(comm_, ierr);
     PC pc = nullptr;
     ierr = KSPGetPC(ksp_, &pc);
-    CHKERRABORT(PETSC_COMM_SELF, ierr);
+    CHKERRABORT(comm_, ierr);
     ierr = PCSetType(pc, PCJACOBI);
-    CHKERRABORT(PETSC_COMM_SELF, ierr);
+    CHKERRABORT(comm_, ierr);
   }
   ierr =
     KSPSetTolerances(ksp_, PCMS_PROJECTION_KSP_RTOL, PCMS_PROJECTION_KSP_ATOL,
                      PETSC_DEFAULT, PETSC_DEFAULT);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
   ierr = KSPSetFromOptions(ksp_);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
   ierr = KSPSetUp(ksp_);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 }
 
 GalerkinProjectionSolver::~GalerkinProjectionSolver()
@@ -99,17 +99,21 @@ Omega_h::Reals GalerkinProjectionSolver::Solve(
   rhs_integrator_->Assemble(sampled_values);
   Vec rhs_vector = rhs_integrator_->GetVector();
 
+  // Laid out like the matrix's rows.
+  Mat A = nullptr;
+  PetscErrorCode ierr = KSPGetOperators(ksp_, &A, nullptr);
+  CHKERRABORT(comm_, ierr);
   Vec solution = nullptr;
-  PetscErrorCode ierr = createSeqVec(PETSC_COMM_SELF, nverts_, &solution);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  ierr = MatCreateVecs(A, &solution, nullptr);
+  CHKERRABORT(comm_, ierr);
 
   ierr = KSPSolve(ksp_, rhs_vector, solution);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 
   auto result = vecToOmegaHReals(solution);
 
   ierr = VecDestroy(&solution);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 
   return result;
 }

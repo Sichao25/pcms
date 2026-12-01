@@ -64,7 +64,7 @@ template <int Dim, typename UnitSampleAt>
 KOKKOS_INLINE_FUNCTION void FillElementSamples(
   const int elm, const int samples_per_element, const Omega_h::LOs& elems2nodes,
   const Omega_h::Reals& mesh_coords,
-  const Kokkos::View<const LO*, DeviceMemorySpace>& global_to_local,
+  const Kokkos::View<const PetscInt*, DeviceMemorySpace>& rows,
   const Kokkos::View<LO*, DeviceMemorySpace>& elements,
   const Kokkos::View<Real**, DeviceMemorySpace>& coords,
   const Kokkos::View<PetscInt*, DeviceMemorySpace>& node_gids,
@@ -87,7 +87,7 @@ KOKKOS_INLINE_FUNCTION void FillElementSamples(
       for (int d = 0; d < Dim; ++d) {
         coords(i, d) += bary[k] * mesh_coords[verts[k] * Dim + d];
       }
-      node_gids(i * nv + k) = static_cast<PetscInt>(global_to_local(verts[k]));
+      node_gids(i * nv + k) = rows(verts[k]);
       coeffs(i * nv + k) = bary[k];
     }
   }
@@ -100,7 +100,7 @@ template <int Dim>
 void FillElementSamples(
   int nelems, int samples_per_element, const Omega_h::LOs& elems2nodes,
   const Omega_h::Reals& mesh_coords,
-  const Kokkos::View<const LO*, DeviceMemorySpace>& global_to_local,
+  const Kokkos::View<const PetscInt*, DeviceMemorySpace>& rows,
   const Kokkos::View<LO*, DeviceMemorySpace>& elements,
   const Kokkos::View<Real**, DeviceMemorySpace>& coords,
   const Kokkos::View<PetscInt*, DeviceMemorySpace>& node_gids,
@@ -112,8 +112,8 @@ void FillElementSamples(
     KOKKOS_LAMBDA(int elm) {
       auto gen = pool.get_state();
       FillElementSamples<Dim>(elm, samples_per_element, elems2nodes,
-                              mesh_coords, global_to_local, elements, coords,
-                              node_gids, coeffs, [&](int /*s*/, Real r[Dim]) {
+                              mesh_coords, rows, elements, coords, node_gids,
+                              coeffs, [&](int /*s*/, Real r[Dim]) {
                                 for (int d = 0; d < Dim; ++d) {
                                   r[d] = gen.drand();
                                 }
@@ -170,8 +170,14 @@ OmegaHMonteCarloRHSIntegrator::OmegaHMonteCarloRHSIntegrator(
   const int nelems = mesh.nelems();
   const int num_samples = nelems * samples_per_element;
   const auto elems2nodes = mesh.ask_down(dim, Omega_h::VERT).ab2b;
+  // PETSc rows for the samples' vertices. Every local element is still
+  // sampled, so on a partitioned mesh a ghost element's load is added by each
+  // rank that holds it: owned-only sampling is still to come.
   const auto mesh_coords = mesh.coords();
-  const auto global_to_local = target_layout->GetGlobalToLocalPermutation();
+  const auto numbering = BuildPetscDofNumbering(*target_layout);
+  const Kokkos::View<const PetscInt*, DeviceMemorySpace> rows =
+    numbering.local_to_row;
+  comm_ = numbering.comm;
 
   Kokkos::View<LO*, DeviceMemorySpace> elements("mc_rhs_elements", num_samples);
   Kokkos::View<Real**, DeviceMemorySpace> coords("mc_rhs_coords", num_samples,
@@ -183,12 +189,10 @@ OmegaHMonteCarloRHSIntegrator::OmegaHMonteCarloRHSIntegrator(
 
   if (dim == 3) {
     FillElementSamples<3>(nelems, samples_per_element, elems2nodes, mesh_coords,
-                          global_to_local, elements, coords, node_gids, coeffs,
-                          seed);
+                          rows, elements, coords, node_gids, coeffs, seed);
   } else {
     FillElementSamples<2>(nelems, samples_per_element, elems2nodes, mesh_coords,
-                          global_to_local, elements, coords, node_gids, coeffs,
-                          seed);
+                          rows, elements, coords, node_gids, coeffs, seed);
   }
   elements_ = std::move(elements);
   coords_ = std::move(coords);
@@ -204,15 +208,15 @@ OmegaHMonteCarloRHSIntegrator::OmegaHMonteCarloRHSIntegrator(
 
   const PetscInt nnz = static_cast<PetscInt>(node_gids_.extent(0));
   PetscErrorCode ierr =
-    createSeqVec(PETSC_COMM_SELF, static_cast<PetscInt>(mesh.nverts()), &vec_);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+    createVec(comm_, numbering.num_owned, numbering.num_global, &vec_);
+  CHKERRABORT(comm_, ierr);
   // VecSetPreallocationCOO takes the COO indices on the host
   // TODO: ask Todd/PETSc folks if there is a better way to do this for GPU
   // support
   auto node_gids_host =
     Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, node_gids_);
   ierr = VecSetPreallocationCOO(vec_, nnz, node_gids_host.data());
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 }
 
 OmegaHMonteCarloRHSIntegrator::~OmegaHMonteCarloRHSIntegrator()
@@ -254,7 +258,7 @@ void OmegaHMonteCarloRHSIntegrator::Assemble(
   PCMS_ALWAYS_ASSERT(sampled_values.extent(1) >= 1);
 
   PetscErrorCode ierr = VecZeroEntries(vec_);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 
   auto sv = sampled_values;
   Kokkos::View<PetscScalar*, DeviceMemorySpace> coo_vals("mc_rhs_coo_vals",
@@ -270,7 +274,7 @@ void OmegaHMonteCarloRHSIntegrator::Assemble(
     });
 
   ierr = VecSetValuesCOO(vec_, coo_vals.data(), ADD_VALUES);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 }
 
 } // namespace pcms::transfer

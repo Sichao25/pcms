@@ -33,7 +33,9 @@ struct Data
   Kokkos::View<PetscInt*, DeviceMemorySpace> node_gids;
   Kokkos::View<Real*, DeviceMemorySpace> coeffs;
   int ndof_per_elem = 0;
-  PetscInt num_target_dofs = 0;
+  MPI_Comm comm = MPI_COMM_NULL;
+  PetscInt num_owned_dofs = 0;
+  PetscInt num_global_dofs = 0;
 };
 
 template <int Dim, int TgtOrder>
@@ -107,7 +109,11 @@ Data BuildDataImpl(const OmegaHLagrangeLayout& target_layout, int quad_order,
   auto bary_coords = ip_data.bary_coords; // device view
   auto weights = ip_data.weights;         // device view
 
-  const auto global_to_local = target_layout.GetGlobalToLocalPermutation();
+  const auto numbering = BuildPetscDofNumbering(target_layout);
+  const Kokkos::View<const PetscInt*, DeviceMemorySpace> rows =
+    numbering.local_to_row;
+  // Only the owner of a target element integrates over it.
+  const auto assembled = AssembledElements(target_mesh);
 
   const Omega_h::LOs tgt2src_offsets = intersections.tgt2src_offsets;
   const Omega_h::LOs tgt2src_indices = intersections.tgt2src_indices;
@@ -117,6 +123,10 @@ Data BuildDataImpl(const OmegaHLagrangeLayout& target_layout, int quad_order,
   Omega_h::Write<Omega_h::LO> ip_counts(nelems, 0, "rhs_ip_counts");
   Kokkos::parallel_for(
     "rhs_count", nelems, KOKKOS_LAMBDA(int elm) {
+      if (!assembled[elm]) {
+        ip_counts[elm] = 0;
+        return;
+      }
       int count = 0;
       detail::ForEachIntersectionSubsimplex<Dim>(
         elm, {tgt2src_offsets, tgt2src_indices}, tgt_coords, src_coords,
@@ -144,6 +154,9 @@ Data BuildDataImpl(const OmegaHLagrangeLayout& target_layout, int quad_order,
 
   Kokkos::parallel_for(
     "rhs_fill", nelems, KOKKOS_LAMBDA(int elm) {
+      if (!assembled[elm]) {
+        return;
+      }
       const auto tgt_verts =
         Omega_h::gather_verts<Dim + 1>(tgt_elems2nodes, elm);
       const Omega_h::Few<Omega_h::Vector<Dim>, Dim + 1> tgt_omh =
@@ -176,8 +189,8 @@ Data BuildDataImpl(const OmegaHLagrangeLayout& target_layout, int quad_order,
             // to it without a search
             source_elements(global_ip) = src_elm;
             for (int k = 0; k < ndof; ++k) {
-              node_gids(global_ip * ndof + k) = static_cast<PetscInt>(
-                Basis::Index(global_to_local, elm, tgt_verts, k));
+              node_gids(global_ip * ndof + k) =
+                static_cast<PetscInt>(Basis::Index(rows, elm, tgt_verts, k));
               coeffs(global_ip * ndof + k) =
                 basis[k] * w * ref_factor * measure;
             }
@@ -193,8 +206,9 @@ Data BuildDataImpl(const OmegaHLagrangeLayout& target_layout, int quad_order,
   d.node_gids = std::move(node_gids);
   d.coeffs = std::move(coeffs);
   d.ndof_per_elem = ndof;
-  d.num_target_dofs =
-    static_cast<PetscInt>(target_layout.GetNumDofHolderWithGhosts());
+  d.comm = numbering.comm;
+  d.num_owned_dofs = numbering.num_owned;
+  d.num_global_dofs = numbering.num_global;
   return d;
 }
 
@@ -216,16 +230,17 @@ OmegaHIntersectionRHSIntegrator::OmegaHIntersectionRHSIntegrator(
   ndof_per_elem_ = data.ndof_per_elem;
 
   const PetscInt nnz = static_cast<PetscInt>(node_gids_.extent(0));
+  comm_ = data.comm;
   PetscErrorCode ierr =
-    createSeqVec(PETSC_COMM_SELF, data.num_target_dofs, &vec_);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+    createVec(comm_, data.num_owned_dofs, data.num_global_dofs, &vec_);
+  CHKERRABORT(comm_, ierr);
   // VecSetPreallocationCOO takes the COO indices on the host
   // TODO: ask Todd/PETSc folks if there is a better way to do this for GPU
   // support
   auto node_gids_host =
     Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, node_gids_);
   ierr = VecSetPreallocationCOO(vec_, nnz, node_gids_host.data());
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 }
 
 OmegaHIntersectionRHSIntegrator::~OmegaHIntersectionRHSIntegrator()
@@ -268,7 +283,7 @@ void OmegaHIntersectionRHSIntegrator::Assemble(
   PCMS_ALWAYS_ASSERT(sampled_values.extent(1) >= 1);
 
   PetscErrorCode ierr = VecZeroEntries(vec_);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 
   auto sv = sampled_values;
   Kokkos::View<PetscScalar*, DeviceMemorySpace> coo_vals("rhs_coo_vals",
@@ -284,7 +299,7 @@ void OmegaHIntersectionRHSIntegrator::Assemble(
     });
 
   ierr = VecSetValuesCOO(vec_, coo_vals.data(), ADD_VALUES);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(comm_, ierr);
 }
 
 // ---------------------------------------------------------------------------

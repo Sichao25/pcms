@@ -19,6 +19,7 @@ namespace pcms::transfer
 
 class GalerkinProjectionSolver;
 class OmegaHMonteCarloRHSIntegrator;
+struct PetscDofNumbering;
 
 // Variance-reduced Monte Carlo Galerkin projection using a control variate.
 //
@@ -74,6 +75,7 @@ private:
   std::unique_ptr<PointEvaluator<Real>> source_at_samples_;
   std::unique_ptr<PointEvaluator<Real>> control_variate_at_samples_;
   std::unique_ptr<GalerkinProjectionSolver> solver_;
+  std::unique_ptr<PetscDofNumbering> numbering_;
 
   mutable Kokkos::View<Real**, DeviceMemorySpace> target_values_;
   mutable Kokkos::View<Real**, DeviceMemorySpace> f_samples_;

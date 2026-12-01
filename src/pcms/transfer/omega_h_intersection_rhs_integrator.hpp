@@ -56,6 +56,7 @@ public:
     Rank2View<const Real, DeviceMemorySpace> sampled_values) override;
 
 private:
+  MPI_Comm comm_ = MPI_COMM_NULL; // the target mesh's; vec_ lives on it
   Vec vec_ = nullptr;
   std::shared_ptr<const omega_h::OmegaHGeometry> source_geometry_;
   Kokkos::View<Real**, DeviceMemorySpace>

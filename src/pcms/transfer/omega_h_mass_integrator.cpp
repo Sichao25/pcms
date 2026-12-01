@@ -28,16 +28,19 @@ namespace
 
 // Fills the diagonal COO entries of a P0 (piecewise-constant) mass matrix: one
 // entry per element on its own DOF, valued at the element measure.
-void FillP0MassCoo(
-  int nelems, const Kokkos::View<const Real*, DeviceMemorySpace>& measures,
-  const Kokkos::View<const LO*, DeviceMemorySpace>& global_to_local,
-  const Kokkos::View<PetscInt*, DeviceMemorySpace>& coo_rows,
-  const Kokkos::View<PetscInt*, DeviceMemorySpace>& coo_cols,
-  const Kokkos::View<PetscScalar*, DeviceMemorySpace>& vals)
+void FillP0MassCoo(int nelems,
+                   const Kokkos::View<const Real*, DeviceMemorySpace>& measures,
+                   const Kokkos::View<const PetscInt*, DeviceMemorySpace>& rows,
+                   const Omega_h::Read<Omega_h::I8>& assembled,
+                   const Kokkos::View<PetscInt*, DeviceMemorySpace>& coo_rows,
+                   const Kokkos::View<PetscInt*, DeviceMemorySpace>& coo_cols,
+                   const Kokkos::View<PetscScalar*, DeviceMemorySpace>& vals)
 {
   Kokkos::parallel_for(
     "mass_p0_diag", nelems, KOKKOS_LAMBDA(int e) {
-      const PetscInt g = static_cast<PetscInt>(global_to_local(e));
+      // An element another rank owns is assembled there; a negative index
+      // makes PETSc's COO assembly drop the entry.
+      const PetscInt g = assembled[e] ? rows(e) : -1;
       coo_rows(e) = g;
       coo_cols(e) = g;
       vals(e) = static_cast<PetscScalar>(measures(e));
@@ -52,21 +55,23 @@ void FillP0MassCoo(
 template <int Dim>
 void FillP1MassCooPattern(
   int nelems, const Omega_h::LOs& elems2nodes,
-  const Kokkos::View<const LO*, DeviceMemorySpace>& global_to_local,
-  bool lumped, const Kokkos::View<PetscInt*, DeviceMemorySpace>& coo_rows,
+  const Kokkos::View<const PetscInt*, DeviceMemorySpace>& rows,
+  const Omega_h::Read<Omega_h::I8>& assembled, bool lumped,
+  const Kokkos::View<PetscInt*, DeviceMemorySpace>& coo_rows,
   const Kokkos::View<PetscInt*, DeviceMemorySpace>& coo_cols)
 {
   constexpr int nv = Dim + 1;
   Kokkos::parallel_for(
     "mass_coo_pattern", nelems, KOKKOS_LAMBDA(int e) {
       const auto verts = Omega_h::gather_verts<nv>(elems2nodes, e);
+      const bool own = assembled[e] != 0;
       for (int i = 0; i < nv; ++i) {
         for (int j = 0; j < nv; ++j) {
           const int idx = e * (nv * nv) + i * nv + j;
-          const auto row = static_cast<PetscInt>(global_to_local(verts[i]));
+          // Negative indices drop an element another rank assembles.
+          const PetscInt row = own ? rows(verts[i]) : -1;
           coo_rows(idx) = row;
-          coo_cols(idx) =
-            lumped ? row : static_cast<PetscInt>(global_to_local(verts[j]));
+          coo_cols(idx) = (lumped || !own) ? row : rows(verts[j]);
         }
       }
     });
@@ -81,9 +86,10 @@ Mat BuildOmegaHMassMatrixImpl(Omega_h::Mesh& mesh,
                               const Geometry& geometry,
                               MassMatrixType mass_type)
 {
-  const auto global_to_local = target_layout.GetGlobalToLocalPermutation();
-  const PetscInt num_dofs =
-    static_cast<PetscInt>(target_layout.GetNumDofHolderWithGhosts());
+  const auto numbering = BuildPetscDofNumbering(target_layout);
+  const Kokkos::View<const PetscInt*, DeviceMemorySpace> rows =
+    numbering.local_to_row;
+  const auto assembled = AssembledElements(mesh);
   const int nelems = mesh.nelems();
   Mat mat = nullptr;
 
@@ -110,20 +116,21 @@ Mat BuildOmegaHMassMatrixImpl(Omega_h::Mesh& mesh,
     Kokkos::View<PetscInt*, DeviceMemorySpace> coo_rows("mass_coo_rows", nnz);
     Kokkos::View<PetscInt*, DeviceMemorySpace> coo_cols("mass_coo_cols", nnz);
     Kokkos::View<PetscScalar*, DeviceMemorySpace> vals("mass_vals", nnz);
-    FillP0MassCoo(nelems, measures, global_to_local, coo_rows, coo_cols, vals);
+    FillP0MassCoo(nelems, measures, rows, assembled, coo_rows, coo_cols, vals);
 
     PetscErrorCode ierr =
-      createSeqAIJMat(PETSC_COMM_SELF, num_dofs, num_dofs, 0, nullptr, &mat);
-    CHKERRABORT(PETSC_COMM_SELF, ierr);
+      createAIJMat(numbering.comm, numbering.num_owned, numbering.num_owned,
+                   numbering.num_global, numbering.num_global, &mat);
+    CHKERRABORT(numbering.comm, ierr);
     auto coo_rows_host =
       Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, coo_rows);
     auto coo_cols_host =
       Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, coo_cols);
     ierr = MatSetPreallocationCOO(mat, nnz, coo_rows_host.data(),
                                   coo_cols_host.data());
-    CHKERRABORT(PETSC_COMM_SELF, ierr);
+    CHKERRABORT(numbering.comm, ierr);
     ierr = MatSetValuesCOO(mat, vals.data(), INSERT_VALUES);
-    CHKERRABORT(PETSC_COMM_SELF, ierr);
+    CHKERRABORT(numbering.comm, ierr);
     return mat;
   }
 
@@ -152,7 +159,7 @@ Mat BuildOmegaHMassMatrixImpl(Omega_h::Mesh& mesh,
   const PetscInt nnz = static_cast<PetscInt>(nelems) * (nv * nv);
   Kokkos::View<PetscInt*, DeviceMemorySpace> coo_rows("mass_coo_rows", nnz);
   Kokkos::View<PetscInt*, DeviceMemorySpace> coo_cols("mass_coo_cols", nnz);
-  FillP1MassCooPattern<Dim>(nelems, elems2nodes, global_to_local,
+  FillP1MassCooPattern<Dim>(nelems, elems2nodes, rows, assembled,
                             mass_type == MassMatrixType::Lumped, coo_rows,
                             coo_cols);
 
@@ -160,17 +167,18 @@ Mat BuildOmegaHMassMatrixImpl(Omega_h::Mesh& mesh,
   // elm_mass_dev is in the same element-major order as coo_rows/coo_cols, so
   // it can be passed directly to MatSetValuesCOO — no host copy needed.
   PetscErrorCode ierr =
-    createSeqAIJMat(PETSC_COMM_SELF, num_dofs, num_dofs, 0, nullptr, &mat);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+    createAIJMat(numbering.comm, numbering.num_owned, numbering.num_owned,
+                 numbering.num_global, numbering.num_global, &mat);
+  CHKERRABORT(numbering.comm, ierr);
   auto coo_rows_host =
     Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, coo_rows);
   auto coo_cols_host =
     Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, coo_cols);
   ierr = MatSetPreallocationCOO(mat, nnz, coo_rows_host.data(),
                                 coo_cols_host.data());
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(numbering.comm, ierr);
   ierr = MatSetValuesCOO(mat, elm_mass_dev.data(), INSERT_VALUES);
-  CHKERRABORT(PETSC_COMM_SELF, ierr);
+  CHKERRABORT(numbering.comm, ierr);
   return mat;
 }
 

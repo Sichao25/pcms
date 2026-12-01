@@ -46,7 +46,8 @@ public:
 
   // Evaluates source_field at the bound integrator's integration points via
   // evaluator into the cached buffer, assembles the RHS, solves M*x = f using
-  // the cached KSP, and returns nodal values on the target mesh.
+  // the cached KSP, and returns the values of the rows this rank owns, in row
+  // order (see PetscDofNumbering).
   //
   // May be called repeatedly with different source fields, provided the target
   // mesh (and therefore M) is unchanged.
@@ -61,7 +62,7 @@ public:
     Rank2View<const Real, DeviceMemorySpace> sampled_values) const;
 
 private:
-  PetscInt nverts_;
+  MPI_Comm comm_ = MPI_COMM_NULL; // the mass matrix's
   KSP ksp_ = nullptr;
   LinearFormIntegrator* rhs_integrator_;
   mutable Kokkos::View<Real**, DeviceMemorySpace> sampled_values_;
