@@ -3,4 +3,5 @@
 if(PCMS_ENABLE_OMEGA_H)
   add_subdirectory(coordinate-transformation-example)
   add_subdirectory(distributed-interpolation-example)
+  add_subdirectory(interpolation-scaling-example)
 endif()
