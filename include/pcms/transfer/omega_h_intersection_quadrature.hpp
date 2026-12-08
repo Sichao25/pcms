@@ -17,8 +17,9 @@ namespace pcms::omega_h
 /// @return points bound on the target geometry, with `other` naming the
 ///         source element of each point
 /// @throws pcms_error if a geometry is not an Omega_h geometry, the meshes'
-///         dimensions differ, the meshes are different and one is partitioned
-///         over several ranks, or there is no rule of the order
+///         dimensions differ, the meshes are different and partitioned and
+///         an owned target element is not covered by the source elements on
+///         its rank (owned and ghost), or there is no rule of the order
 [[nodiscard]] Quadrature CreateIntersectionQuadrature(
   std::shared_ptr<const Geometry> source,
   std::shared_ptr<const Geometry> target, int order);

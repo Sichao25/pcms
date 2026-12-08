@@ -1,12 +1,23 @@
 #include "pcms/transfer/petsc_solver.hpp"
+#include "pcms/configuration.hpp"
 #include "pcms/field/point_rows.hpp"
 #include "pcms/transfer/petsc_utils.hpp"
 #include "pcms/utility/assert.hpp"
+#ifdef PCMS_ENABLE_OMEGA_H
+#include "pcms/backends/omega_h/lagrange_layout.hpp"
+#include <Omega_h_comm.hpp>
+#endif
+#ifdef PCMS_ENABLE_OMEGA_H_MESHFIELDS
+#include "pcms/backends/omega_h_meshfields/layout.hpp"
+#endif
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
+#include <petscao.h>
 #include <petscksp.h>
+#include <limits>
 #include <memory>
 #include <type_traits>
+#include <vector>
 
 namespace pcms::transfer::detail
 {
@@ -68,7 +79,111 @@ DeviceView<GO> SortedGids(GlobalIDView<DeviceMemorySpace> gids)
   return sorted;
 }
 
-// the row of `gid`, or -1 if no owned holder has it (PETSc ignores the entry)
+// The ranks the rows of `layout` are distributed over: PETSC_COMM_SELF for a
+// serial layout, MPI_COMM_NULL for a distributed one whose ranks are unknown.
+MPI_Comm Communicator(const FieldLayout& layout)
+{
+  if (!layout.IsDistributed()) {
+    return PETSC_COMM_SELF;
+  }
+#ifdef PCMS_ENABLE_OMEGA_H
+  if (const auto* omega_h =
+        dynamic_cast<const omega_h::OmegaHLagrangeLayout*>(&layout)) {
+    return omega_h->GetMesh().comm()->get_impl();
+  }
+#endif
+#ifdef PCMS_ENABLE_OMEGA_H_MESHFIELDS
+  if (const auto* meshfields =
+        dynamic_cast<const omega_h_meshfields::MeshFieldsAdapterLayout*>(
+          &layout)) {
+    return meshfields->GetMesh().comm()->get_impl();
+  }
+#endif
+  return MPI_COMM_NULL;
+}
+
+// The rows of a distributed matrix: each rank owns the rows [start, start +
+// size) of its owned holders, in ascending global-id order.
+struct Numbering
+{
+  PetscInt start = 0;
+  PetscInt global = 0;
+  // the row of each holder the evaluation rows index: a ghost has its owner's
+  // row, a holder no rank owns -1 (PETSc ignores the entry)
+  DeviceView<PetscInt> holder_rows;
+};
+
+PetscInt ToPetscInt(GO value)
+{
+  if (value > std::numeric_limits<PetscInt>::max()) {
+    throw pcms_error("PetscSolver: a global id exceeds the PETSc index range; "
+                     "configure PETSc with --with-64-bit-indices");
+  }
+  return static_cast<PetscInt>(value);
+}
+
+// Collective over `comm`.
+Numbering Number(MPI_Comm comm, const DeviceView<GO>& sorted,
+                 GlobalIDView<DeviceMemorySpace> holder_gids)
+{
+  const auto sorted_h =
+    Kokkos::create_mirror_view_and_copy(HostMemorySpace{}, sorted);
+  const auto size = static_cast<PetscInt>(sorted_h.extent(0));
+  Numbering numbering;
+  MPI_Exscan(&size, &numbering.start, 1, MPIU_INT, MPI_SUM, comm);
+  int rank = 0;
+  MPI_Comm_rank(comm, &rank);
+  if (rank == 0) {
+    numbering.start = 0; // MPI_Exscan leaves it undefined there
+  }
+  MPI_Allreduce(&size, &numbering.global, 1, MPIU_INT, MPI_SUM, comm);
+  const GO local_max_gid = size > 0 ? sorted_h(size - 1) : -1;
+  GO max_gid = -1;
+  MPI_Allreduce(&local_max_gid, &max_gid, 1, MPI_INT64_T, MPI_MAX, comm);
+
+  std::vector<PetscInt> application(size);
+  std::vector<PetscInt> petsc(size);
+  for (PetscInt i = 0; i < size; ++i) {
+    application[i] = ToPetscInt(sorted_h(i));
+    petsc[i] = numbering.start + i;
+  }
+  // global ids 0..global-1 (one owner each) allow the memory-scalable map
+  const bool permutation = max_gid + 1 == numbering.global;
+  AO ao = nullptr;
+  if (permutation) {
+    Check(AOCreateMemoryScalable(comm, size, application.data(), petsc.data(),
+                                 &ao));
+  } else {
+    Check(AOCreateMapping(comm, size, application.data(), petsc.data(), &ao));
+  }
+  const PetscPtr<AO, AODestroy> owner(ao);
+
+  const auto num_holders = static_cast<PetscInt>(holder_gids.size());
+  std::vector<PetscInt> rows(num_holders);
+  {
+    Kokkos::View<GO*, DeviceMemorySpace> gids(
+      Kokkos::view_alloc(Kokkos::WithoutInitializing, "petsc_holder_gids"),
+      num_holders);
+    Kokkos::parallel_for(
+      "pcms::PetscSolver::CopyHolderGids",
+      Kokkos::RangePolicy<DefaultExecutionSpace>(0, num_holders),
+      KOKKOS_LAMBDA(const LO h) { gids(h) = holder_gids[h]; });
+    const auto gids_h =
+      Kokkos::create_mirror_view_and_copy(HostMemorySpace{}, gids);
+    for (PetscInt h = 0; h < num_holders; ++h) {
+      // the memory-scalable map knows only 0..global-1
+      const GO gid = gids_h(h);
+      rows[h] = gid < 0 || (permutation && gid > max_gid) ? -1 : ToPetscInt(gid);
+    }
+  }
+  Check(AOApplicationToPetsc(ao, num_holders, rows.data()));
+  Kokkos::View<PetscInt*, HostMemorySpace> rows_h(rows.data(), rows.size());
+  numbering.holder_rows = Kokkos::create_mirror_view_and_copy(
+    DeviceMemorySpace{}, rows_h);
+  return numbering;
+}
+
+// the local row of `gid`, or -1 if no owned holder has it
 KOKKOS_INLINE_FUNCTION PetscInt RowOf(const DeviceView<GO>& sorted, GO gid)
 {
   LO lo = 0;
@@ -102,8 +217,7 @@ DeviceView<PetscInt> OwnedRows(GlobalIDView<DeviceMemorySpace> gids,
 }
 
 // The COO entries of E^T W E: one n x n block per run of consecutive points
-// with the same support (an element's points); rows and columns are the ranks
-// of the holders' global ids among the owned ones.
+// with the same support (an element's points), in the holders' global rows.
 struct Coo
 {
   DeviceView<PetscInt> rows;
@@ -132,22 +246,13 @@ KOKKOS_INLINE_FUNCTION bool StartsBlock(
 }
 
 Coo AssembleCoo(const pcms::detail::PointRows& rows,
-                GlobalIDView<DeviceMemorySpace> gids,
-                const DeviceView<GO>& sorted,
+                const DeviceView<PetscInt>& holder_rows,
                 const Kokkos::View<const Real*, DeviceMemorySpace>& weights)
 {
   const auto num_points = static_cast<LO>(rows.offsets.extent(0)) - 1;
   const auto offsets = rows.offsets;
   const auto holders = rows.holders;
   const auto entries = rows.values;
-  DeviceView<PetscInt> holder_rows(
-    Kokkos::view_alloc(Kokkos::WithoutInitializing, "coo_holder_rows"),
-    gids.size());
-  Kokkos::parallel_for(
-    "pcms::PetscSolver::HolderRows",
-    Kokkos::RangePolicy<DefaultExecutionSpace>(
-      0, static_cast<LO>(holder_rows.extent(0))),
-    KOKKOS_LAMBDA(const LO h) { holder_rows(h) = RowOf(sorted, gids[h]); });
 
   // the first point of each block, and num_points after the last
   DeviceView<LO> first(
@@ -212,7 +317,8 @@ Coo AssembleCoo(const pcms::detail::PointRows& rows,
   return coo;
 }
 
-// x = B^-1 b by a KSP on the assembled B, one solve per component
+// x = B^-1 b by a KSP on the assembled B, one solve per component, over the
+// ranks of the layout
 class PetscSolver final : public LinearSolver
 {
 public:
@@ -220,9 +326,10 @@ public:
               const pcms::detail::LinearSolveOptions& options)
   {
     const auto& layout = *form.TestSpace()->GetLayout();
-    if (layout.IsDistributed()) {
-      throw pcms_error("PetscSolver: the assembled solve is serial; the "
-                       "layout is distributed");
+    const MPI_Comm comm = Communicator(layout);
+    if (comm == MPI_COMM_NULL) {
+      throw pcms_error("PetscSolver: the layout is distributed over ranks the "
+                       "assembled solve cannot number its rows on");
     }
     if (form.UsesMetric()) {
       throw pcms_error("PetscSolver: the assembled solve needs G = I");
@@ -237,7 +344,10 @@ public:
     size_ = static_cast<PetscInt>(sorted.extent(0));
     owned_rows_ = OwnedRows(gids, sorted);
 
-    const auto coo = AssembleCoo(source->Rows(), source->HolderGids(), sorted,
+    // only the owner of an element has its points, so the ranks' entries,
+    // which PETSc adds up, count each element once
+    const auto numbering = Number(comm, sorted, source->HolderGids());
+    const auto coo = AssembleCoo(source->Rows(), numbering.holder_rows,
                                  form.GetQuadrature().weights);
     const auto nnz = static_cast<PetscCount>(coo.rows.extent(0));
     // the symbolic phase of PETSc runs on the host
@@ -246,19 +356,19 @@ public:
     auto coo_columns =
       Kokkos::create_mirror_view_and_copy(HostMemorySpace{}, coo.columns);
     Mat matrix = nullptr;
-    Check(createSeqAIJMat(PETSC_COMM_SELF, size_, size_, 0, nullptr, &matrix));
+    Check(createAIJMat(comm, size_, numbering.global, &matrix));
     matrix_.reset(matrix);
     Check(MatSetPreallocationCOO(matrix_.get(), nnz, coo_rows.data(),
                                  coo_columns.data()));
     Check(MatSetValuesCOO(matrix_.get(), coo.values.data(), INSERT_VALUES));
     Vec vector = nullptr;
-    Check(createSeqVec(PETSC_COMM_SELF, size_, &vector));
+    Check(createVec(comm, size_, numbering.global, &vector));
     rhs_.reset(vector);
-    Check(createSeqVec(PETSC_COMM_SELF, size_, &vector));
+    Check(createVec(comm, size_, numbering.global, &vector));
     solution_.reset(vector);
 
     KSP ksp = nullptr;
-    Check(KSPCreate(PETSC_COMM_SELF, &ksp));
+    Check(KSPCreate(comm, &ksp));
     ksp_.reset(ksp);
     Check(KSPSetOperators(ksp_.get(), matrix_.get(), matrix_.get()));
     Check(KSPSetType(ksp_.get(), KSPCG));
@@ -268,7 +378,7 @@ public:
     Check(KSPSetNormType(ksp_.get(), KSP_NORM_UNPRECONDITIONED));
     Check(KSPSetTolerances(
       ksp_.get(), options.relative_tolerance, PETSC_DEFAULT, PETSC_DEFAULT,
-      options.max_iterations > 0 ? options.max_iterations : size_));
+      options.max_iterations > 0 ? options.max_iterations : numbering.global));
     if (!options.petsc_options_prefix.empty()) {
       Check(
         KSPSetOptionsPrefix(ksp_.get(), options.petsc_options_prefix.c_str()));

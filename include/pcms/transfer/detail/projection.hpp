@@ -26,7 +26,8 @@ struct LinearSolveOptions
     /// Conjugate gradients preconditioned by the lumped mass, matrix free
     MatrixFree,
     /// PETSc KSP on the assembled matrix (conjugate gradients preconditioned
-    /// by its diagonal, unless the PETSc options say otherwise); needs
+    /// by its diagonal, unless the PETSc options say otherwise), over the
+    /// ranks of a layout on one rank or on an Omega_h mesh; needs
     /// PCMS_ENABLE_PETSC
     Assembled
   };

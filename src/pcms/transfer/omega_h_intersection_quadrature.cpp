@@ -5,6 +5,7 @@
 #include "pcms/transfer/omega_h_form_integrator_utils.hpp"
 #include "pcms/utility/arrays.hpp"
 #include <Omega_h_for.hpp>
+#include <Omega_h_array_ops.hpp>
 #include <Omega_h_shape.hpp>
 #include <algorithm>
 
@@ -17,7 +18,7 @@ namespace
 template <int Dim>
 Quadrature CreateIntersectionQuadratureImpl(
   std::shared_ptr<const OmegaHGeometry> source,
-  std::shared_ptr<const OmegaHGeometry> target, int order)
+  std::shared_ptr<const OmegaHGeometry> target, int order, bool check_covered)
 {
   // the reference rule's weights sum to 1 / Dim!
   constexpr Real ReferenceFactor = (Dim == 3) ? 6.0 : 2.0;
@@ -36,21 +37,39 @@ Quadrature CreateIntersectionQuadratureImpl(
   // the owned target elements only: a ghosted mesh also holds copies of its
   // neighbours'
   const auto owned = target_mesh.owned(Dim);
+  const auto measures = Omega_h::measure_elements_real(&target_mesh);
 
   Omega_h::Write<Omega_h::LO> counts(nelems, 0, "quadrature_counts");
+  // the owned target elements the source elements on this rank do not cover
+  Omega_h::Write<Omega_h::LO> uncovered(nelems, 0, "uncovered");
   Kokkos::parallel_for(
     "CreateIntersectionQuadrature::count", nelems, KOKKOS_LAMBDA(int elm) {
       if (!owned[elm]) {
         return;
       }
       int count = 0;
+      Real covered = 0;
       transfer::detail::ForEachIntersectionSubsimplex<Dim>(
         elm, intersections, tgt_coords, src_coords, tgt_elems2nodes,
         src_elems2nodes,
         [&](const Omega_h::Few<Omega_h::Vector<Dim>, Dim + 1>&, int,
-            Omega_h::Real) { count += npts; });
+            Omega_h::Real measure) {
+          count += npts;
+          covered += measure;
+        });
       counts[elm] = count;
+      const Real measure = Kokkos::fabs(measures[elm]);
+      uncovered[elm] = covered < (1 - 1e-8) * measure ? 1 : 0;
     });
+  // Each rank intersects only its own parts of the meshes: a piece of a
+  // target element in a source element on another rank would be lost.
+  if (check_covered &&
+      target_mesh.comm()->allreduce(
+        Omega_h::get_sum(Omega_h::LOs(uncovered)), OMEGA_H_SUM) > 0) {
+    throw pcms_error(
+      "CreateIntersectionQuadrature: a target element is not covered by the "
+      "source elements on its rank; ghost more layers of the source mesh");
+  }
   const auto offsets =
     Omega_h::offset_scan(Omega_h::Read<Omega_h::LO>(counts), "offsets");
   const int num_points = offsets.last();
@@ -115,19 +134,17 @@ Quadrature CreateIntersectionQuadrature(std::shared_ptr<const Geometry> source,
   auto& source_mesh = s->GetMesh();
   auto& target_mesh = t->GetMesh();
   // each rank intersects only its own parts of the two meshes
-  if (&source_mesh != &target_mesh &&
-      (source_mesh.comm()->size() > 1 || target_mesh.comm()->size() > 1)) {
-    throw pcms_error(
-      "CreateIntersectionQuadrature: meshes partitioned over several ranks "
-      "are only supported when source and target are the same mesh");
-  }
+  const bool check_covered =
+    &source_mesh != &target_mesh &&
+    (source_mesh.comm()->size() > 1 || target_mesh.comm()->size() > 1);
   // order 1 is the lowest rule; it is exact for order 0
   order = std::max(1, order);
   if (t->GetMesh().dim() == 3) {
     return CreateIntersectionQuadratureImpl<3>(std::move(s), std::move(t),
-                                               order);
+                                               order, check_covered);
   }
-  return CreateIntersectionQuadratureImpl<2>(std::move(s), std::move(t), order);
+  return CreateIntersectionQuadratureImpl<2>(std::move(s), std::move(t), order,
+                                             check_covered);
 }
 
 } // namespace pcms::omega_h

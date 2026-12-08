@@ -305,8 +305,9 @@ void check_reductions(const std::shared_ptr<const pcms::FunctionSpace>& space,
 }
 
 #ifdef PCMS_ENABLE_OMEGA_H_MESHFIELDS
-// two different partitioned meshes have no intersection quadrature yet
-void check_intersection_needs_same_mesh(
+// two different partitioned meshes have an intersection quadrature only where
+// the source elements on each rank cover its owned target elements
+void check_intersection_needs_coverage(
   const std::shared_ptr<const pcms::Geometry>& source,
   const std::shared_ptr<const pcms::Geometry>& target)
 {
@@ -316,8 +317,8 @@ void check_intersection_needs_same_mesh(
   } catch (const pcms::pcms_error&) {
     threw = true;
   }
-  require(threw, "CreateIntersectionQuadrature accepted two different "
-                 "partitioned meshes");
+  require(threw, "CreateIntersectionQuadrature accepted target elements "
+                 "partly in source elements on other ranks");
 }
 #endif
 } // namespace
@@ -361,7 +362,13 @@ int main(int argc, char** argv)
           pcms::LagrangeOptions{.backend = pcms::LagrangeBackend::OmegaH}),
         n);
 #ifdef PCMS_ENABLE_OMEGA_H_MESHFIELDS
-      check_intersection_needs_same_mesh(geometry, partitioned_geometry);
+      // a target of other cells crosses the source's partition boundaries,
+      // and the source has no ghosts
+      auto coarse = Omega_h::build_box(world, OMEGA_H_SIMPLEX, 1.0, 1.0, 0.0,
+                                       n - 1, n + 3, 0, false);
+      check_intersection_needs_coverage(
+        partitioned_geometry,
+        pcms::CreateGeometry(coarse, pcms::detail::DeferredCartesian()));
 #endif
       if (world->rank() == 0) {
         std::printf("distributed field test passed\n");

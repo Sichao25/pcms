@@ -8,27 +8,30 @@
 
 namespace pcms::transfer
 {
-PetscErrorCode createSeqAIJMat(MPI_Comm comm, PetscInt m, PetscInt n,
-                               PetscInt nz, const PetscInt nnz[], Mat* mat)
+PetscErrorCode createAIJMat(MPI_Comm comm, PetscInt m, PetscInt M, Mat* mat)
 {
   PetscFunctionBeginUser;
+  PetscCall(MatCreate(comm, mat));
+  PetscCall(MatSetSizes(*mat, m, m, M, M));
 #if defined(PETSC_HAVE_KOKKOS) &&                                              \
   (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
-  PetscCall(MatCreateSeqAIJKokkos(comm, m, n, nz, nnz, mat));
+  PetscCall(MatSetType(*mat, MATAIJKOKKOS));
 #else
-  PetscCall(MatCreateSeqAIJ(comm, m, n, nz, nnz, mat));
+  PetscCall(MatSetType(*mat, MATAIJ));
 #endif
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-PetscErrorCode createSeqVec(MPI_Comm comm, PetscInt n, Vec* vec)
+PetscErrorCode createVec(MPI_Comm comm, PetscInt n, PetscInt N, Vec* vec)
 {
   PetscFunctionBeginUser;
+  PetscCall(VecCreate(comm, vec));
+  PetscCall(VecSetSizes(*vec, n, N));
 #if defined(PETSC_HAVE_KOKKOS) &&                                              \
   (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
-  PetscCall(VecCreateSeqKokkos(comm, n, vec));
+  PetscCall(VecSetType(*vec, VECKOKKOS));
 #else
-  PetscCall(VecCreateSeq(comm, n, vec));
+  PetscCall(VecSetType(*vec, VECSTANDARD));
 #endif
   PetscFunctionReturn(PETSC_SUCCESS);
 }

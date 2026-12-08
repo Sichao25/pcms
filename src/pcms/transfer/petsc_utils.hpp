@@ -16,13 +16,14 @@
 
 namespace pcms::transfer
 {
-// Creates a sequential AIJ matrix: Kokkos AIJ on GPU builds, AIJ otherwise.
-// Pass nz=0 and nnz=nullptr when using COO preallocation afterwards.
-PetscErrorCode createSeqAIJMat(MPI_Comm comm, PetscInt m, PetscInt n,
-                               PetscInt nz, const PetscInt nnz[], Mat* mat);
+// Creates an AIJ matrix distributed over `comm`, with `m` rows and columns on
+// this rank and `M` in all: Kokkos AIJ on GPU builds, AIJ otherwise.
+// Preallocate it with MatSetPreallocationCOO.
+PetscErrorCode createAIJMat(MPI_Comm comm, PetscInt m, PetscInt M, Mat* mat);
 
-// Creates a sequential vector: a Kokkos vector on GPU builds, Seq otherwise.
-PetscErrorCode createSeqVec(MPI_Comm comm, PetscInt n, Vec* vec);
+// Creates a vector distributed over `comm`, with `n` entries on this rank and
+// `N` in all: a Kokkos vector on GPU builds, a standard one otherwise.
+PetscErrorCode createVec(MPI_Comm comm, PetscInt n, PetscInt N, Vec* vec);
 } // namespace pcms::transfer
 
 #endif // PCMS_TRANSFER_PETSC_UTILS_HPP

@@ -88,6 +88,21 @@ if(PCMS_ENABLE_OMEGA_H AND TARGET pcms::coupler)
     mpi_test(test_distributed_forms_4p 4
              $<TARGET_FILE:test_distributed_forms>)
   endif()
+  if(PCMS_ENABLE_PETSC)
+    add_exe(test_distributed_projection)
+    target_link_libraries(test_distributed_projection pcms::transfer)
+    if(PCMS_ENABLE_OMEGA_H_MESHFIELDS)
+      target_link_libraries(test_distributed_projection meshfields::meshfields)
+    endif()
+    mpi_test(test_distributed_projection_1p 1
+             $<TARGET_FILE:test_distributed_projection>)
+    foreach(np 2 3 4)
+      if(HOST_NPROC GREATER_EQUAL ${np})
+        mpi_test(test_distributed_projection_${np}p ${np}
+                 $<TARGET_FILE:test_distributed_projection>)
+      endif()
+    endforeach()
+  endif()
   if(HOST_NPROC GREATER_EQUAL 2)
     mpi_test(test_distributed_evaluate_2p 2
              $<TARGET_FILE:test_distributed_evaluate>)

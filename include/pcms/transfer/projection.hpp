@@ -68,10 +68,14 @@ struct ConservativeProjectionOptions
 
 /// Conservative (Galerkin L2) projection from source_space to target_space
 /// using exact mesh intersection. Both spaces must be scalar Lagrange spaces
-/// on Omega_h discretizations. The operator holds both spaces.
+/// on Omega_h discretizations. The operator holds both spaces. Each rank
+/// intersects only its own parts of the meshes, so on different partitioned
+/// meshes the source mesh needs enough ghost layers that the source elements
+/// on a rank cover its owned target elements.
 /// @throws pcms_error if a space is null, if the spaces are on different
-///         meshes and one is partitioned over several ranks (not supported
-///         yet), or in a build without PCMS_ENABLE_OMEGA_H
+///         partitioned meshes and an owned target element is not covered by
+///         the source elements on its rank, or in a build without
+///         PCMS_ENABLE_OMEGA_H
 std::unique_ptr<TransferOperator<Real>> CreateConservativeProjection(
   std::shared_ptr<const FunctionSpace> source_space,
   std::shared_ptr<const FunctionSpace> target_space,
