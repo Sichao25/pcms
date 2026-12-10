@@ -12,11 +12,12 @@
 //   osh_scale initial.osh 100000 scaled_1e5.osh
 // and run
 //   mpirun -np 8 ./interpolation_scaling initial.osh scaled_1e5.osh out
-// The source mesh must have the scalar real vertex tags ice_thickness and
-// surface_height; each is interpolated to the target as TAG_interpolation,
-// and both meshes are written to OUTPUT_DIR as VTK (humboldt_input and
-// humboldt_transfer). A mesh written on fewer parts than there are ranks is
-// repartitioned over all of them.
+// The source mesh must have the real vertex tags bed_topography, temperature
+// and basal_friction; each is interpolated to the target as
+// TAG_interpolation with all its components at once, and both meshes are
+// written to OUTPUT_DIR as VTK (humboldt_input and humboldt_transfer). A mesh
+// written on fewer parts than there are ranks is repartitioned over all of
+// them.
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Timer.hpp>
 #include <Omega_h_file.hpp>
@@ -29,8 +30,12 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace pcms;
 using HostView = Kokkos::View<Real**, HostMemorySpace>;
@@ -38,24 +43,37 @@ using HostView = Kokkos::View<Real**, HostMemorySpace>;
 namespace
 {
 
-// Sets `field` to the scalar real vertex tag `name` of `mesh`.
+// The number of components of the real vertex tag `name` of `mesh`.
+int NumComponents(Omega_h::Mesh& mesh, const std::string& name)
+{
+  if (!mesh.has_tag(0, name) ||
+      !Omega_h::is<Omega_h::Real>(mesh.get_tagbase(0, name))) {
+    throw std::runtime_error("expected a real vertex tag: " + name);
+  }
+  return mesh.get_tagbase(0, name)->ncomps();
+}
+
+// Sets `field` to the real vertex tag `name` of `mesh`, which has as many
+// components as `field`.
 void ReadTag(Omega_h::Mesh& mesh, const std::string& name,
              Function<Real>& field)
 {
-  if (!mesh.has_tag(0, name) ||
-      !Omega_h::is<Omega_h::Real>(mesh.get_tagbase(0, name)) ||
-      mesh.get_tagbase(0, name)->ncomps() != 1) {
-    throw std::runtime_error("expected a scalar real vertex tag: " + name);
+  const int ncomps = field.GetLayout().GetNumComponents();
+  if (NumComponents(mesh, name) != ncomps) {
+    throw std::runtime_error("unexpected number of components: " + name);
   }
   const Omega_h::HostRead<Omega_h::Real> tag(
     mesh.get_array<Omega_h::Real>(0, name));
   const Omega_h::HostRead<Omega_h::I8> owned(mesh.owned(0));
-  HostView values("values", field.GetLayout().GetNumDofHolder(), 1);
+  HostView values("values", field.GetLayout().GetNumDofHolder(), ncomps);
   // Omega_h P1 DOFs are the owned vertices, in vertex order.
   LO row = 0;
   for (LO vertex = 0; vertex < mesh.nverts(); ++vertex) {
     if (owned[vertex]) {
-      values(row++, 0) = tag[vertex];
+      for (int c = 0; c < ncomps; ++c) {
+        values(row, c) = tag[vertex * ncomps + c];
+      }
+      ++row;
     }
   }
   // The checked write also brings the other ranks' copies up to date.
@@ -63,26 +81,38 @@ void ReadTag(Omega_h::Mesh& mesh, const std::string& name,
     field.GetData().GetValueBasis(), MakeConstRank2View(values)));
 }
 
-// Sets the vertex tag `name` of `mesh` to `field`.
+// Sets the vertex tag `name` of `mesh` to `field`, with all its components.
 void WriteTag(Omega_h::Mesh& mesh, const std::string& name,
               const Function<Real>& field)
 {
+  const int ncomps = field.GetLayout().GetNumComponents();
   const auto values = field.GetDOFHolderDataHost().GetValues();
-  Omega_h::HostWrite<Omega_h::Real> tag(mesh.nverts());
+  Omega_h::HostWrite<Omega_h::Real> tag(mesh.nverts() * ncomps);
   const Omega_h::HostRead<Omega_h::I8> owned(mesh.owned(0));
   LO row = 0;
   for (LO vertex = 0; vertex < mesh.nverts(); ++vertex) {
     if (owned[vertex]) {
-      tag[vertex] = values(row++, 0);
+      for (int c = 0; c < ncomps; ++c) {
+        tag[vertex * ncomps + c] = values(row, c);
+      }
+      ++row;
     }
   }
-  const auto data = mesh.sync_array(0, Omega_h::read(tag.write()), 1);
+  const auto data = mesh.sync_array(0, Omega_h::read(tag.write()), ncomps);
   if (mesh.has_tag(0, name)) {
     mesh.set_tag(0, name, data);
   } else {
-    mesh.add_tag(0, name, 1, data);
+    mesh.add_tag(0, name, ncomps, data);
   }
 }
+
+// Spaces and interpolator for fields with one number of components.
+struct Transfer
+{
+  std::shared_ptr<const FunctionSpace> source_space;
+  std::shared_ptr<const FunctionSpace> target_space;
+  std::unique_ptr<TransferOperator<Real>> interpolator;
+};
 
 // The mesh at `path`, partitioned over all ranks.
 Omega_h::Mesh ReadMesh(Omega_h::Library& lib, const std::string& path)
@@ -99,11 +129,37 @@ Omega_h::Mesh ReadMesh(Omega_h::Library& lib, const std::string& path)
   return mesh;
 }
 
-// Max over the ranks of the seconds since `timer` was reset.
-double MaxSeconds(const Omega_h::CommPtr& world, const Kokkos::Timer& timer)
+// Times steps over all ranks: each step starts after a barrier, and its time
+// is the max over the ranks.
+class StepTimer
 {
-  return world->allreduce(timer.seconds(), OMEGA_H_MAX);
-}
+public:
+  explicit StepTimer(Omega_h::CommPtr world) : world_(std::move(world))
+  {
+    Restart();
+  }
+
+  // Starts a step.
+  void Restart()
+  {
+    world_->barrier();
+    timer_.reset();
+  }
+
+  // Prints the time since the step started as `step` and starts the next.
+  void Lap(const std::string& step)
+  {
+    const double seconds = world_->allreduce(timer_.seconds(), OMEGA_H_MAX);
+    if (world_->rank() == 0) {
+      std::printf("%-36s %.3e s\n", step.c_str(), seconds);
+    }
+    Restart();
+  }
+
+private:
+  Omega_h::CommPtr world_;
+  Kokkos::Timer timer_;
+};
 
 } // namespace
 
@@ -125,55 +181,69 @@ int main(int argc, char** argv)
     if (source_mesh.dim() != target_mesh.dim()) {
       throw std::runtime_error("the meshes have different dimensions");
     }
-
-    // Geometries and linear Lagrange spaces, exactly as in serial code. The
-    // Omega_h backend is the one whose DOFs ReadTag and WriteTag assume.
-    const auto system = csys::CreateCartesian(source_mesh.dim());
-    const LagrangeOptions native{.backend = LagrangeBackend::OmegaH};
-    auto source_space = CreateLagrangeSpace(
-      omega_h::CreateGeometry(source_mesh, system), 1, 1, native);
-    auto target_space = CreateLagrangeSpace(
-      omega_h::CreateGeometry(target_mesh, system), 1, 1, native);
-
-    auto source = source_space->CreateFunction<Real>("source");
-    auto target = target_space->CreateFunction<Real>("target");
-
-    // Once: finds the source element and owning rank of each target DOF
-    // holder, and plans the exchange of their values. Target points outside
-    // the source mesh get 0.
-    const OutOfBoundsPolicy outside{OutOfBoundsMode::FILL, 0.0};
-    world->barrier();
-    Kokkos::Timer timer;
-    const auto interpolator =
-      CreateInterpolator<Real>(source_space, target_space, outside);
-    const double create_seconds = MaxSeconds(world, timer);
-
     const auto dim = source_mesh.dim();
     const long long source_elems = source_mesh.nglobal_ents(dim);
     const long long target_elems = target_mesh.nglobal_ents(dim);
     if (world->rank() == 0) {
-      std::printf("ranks %d  source elements %lld  target elements %lld\n"
-                  "create %.3e s\n",
-                  world->size(), source_elems, target_elems, create_seconds);
+      std::printf("ranks %d  source elements %lld  target elements %lld\n",
+                  world->size(), source_elems, target_elems);
     }
 
+    const std::vector<std::string> tags{"bed_topography", "temperature",
+                                        "basal_friction"};
+
+    // Timed: the setup of geometries and spaces, the creation of the
+    // interpolators, and each transfer.
+    StepTimer timer(world);
+
+    // Geometries and linear Lagrange spaces, exactly as in serial code, one
+    // pair per number of components (temperature has one per layer). The
+    // Omega_h backend is the one whose DOFs ReadTag and WriteTag assume.
+    const auto system = csys::CreateCartesian(source_mesh.dim());
+    const LagrangeOptions native{.backend = LagrangeBackend::OmegaH};
+    const auto source_geometry = omega_h::CreateGeometry(source_mesh, system);
+    const auto target_geometry = omega_h::CreateGeometry(target_mesh, system);
+    std::map<int, Transfer> transfers;
+    for (const auto& tag : tags) {
+      const int ncomps = NumComponents(source_mesh, tag);
+      auto& transfer = transfers[ncomps];
+      if (transfer.source_space == nullptr) {
+        transfer.source_space =
+          CreateLagrangeSpace(source_geometry, 1, ncomps, native);
+        transfer.target_space =
+          CreateLagrangeSpace(target_geometry, 1, ncomps, native);
+      }
+    }
+    timer.Lap("setup");
+
+    // Once per interpolator: finds the source element and owning rank of each
+    // target DOF holder, and plans the exchange of their values. Target points
+    // outside the source mesh get 0.
+    const OutOfBoundsPolicy outside{OutOfBoundsMode::FILL, 0.0};
+    for (auto& [ncomps, transfer] : transfers) {
+      transfer.interpolator = CreateInterpolator<Real>(
+        transfer.source_space, transfer.target_space, outside);
+    }
+    timer.Lap("CreateInterpolator");
+
     // Every tag reuses the plan made above: Apply only evaluates and
-    // exchanges values along it. Only Apply is timed.
+    // exchanges values along it.
     Omega_h::TagSet source_tags;
     Omega_h::TagSet target_tags;
-    for (const std::string tag : {"ice_thickness", "surface_height"}) {
+    for (const auto& tag : tags) {
       const auto interpolated = tag + "_interpolation";
+      const int ncomps = NumComponents(source_mesh, tag);
+      const auto& transfer = transfers.at(ncomps);
+      auto source = transfer.source_space->CreateFunction<Real>(tag);
+      auto target = transfer.target_space->CreateFunction<Real>(interpolated);
       ReadTag(source_mesh, tag, source);
-      world->barrier();
-      timer.reset();
-      interpolator->Apply(source, target);
-      const double apply_seconds = MaxSeconds(world, timer);
+      timer.Restart();
+      transfer.interpolator->Apply(source, target);
+      timer.Lap("transfer " + tag + " (" + std::to_string(ncomps) +
+                " components)");
       WriteTag(target_mesh, interpolated, target);
       source_tags[0].insert(tag);
       target_tags[0].insert(interpolated);
-      if (world->rank() == 0) {
-        std::printf("apply %.3e s  %s\n", apply_seconds, tag.c_str());
-      }
     }
 
     source_tags[dim].insert("owner");
