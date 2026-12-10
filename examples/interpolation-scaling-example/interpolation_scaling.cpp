@@ -23,10 +23,12 @@
 #include <Omega_h_file.hpp>
 #include <Omega_h_library.hpp>
 #include <Omega_h_mesh.hpp>
+#include <Omega_h_shape.hpp>
 #include <pcms/backends/omega_h/omega_h.hpp>
 #include <pcms/field/function_spaces.hpp>
 #include <pcms/transfer/interpolator.hpp>
 #include <pcms/utility/coordinate_systems/cartesian.hpp>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -104,6 +106,58 @@ void WriteTag(Omega_h::Mesh& mesh, const std::string& name,
   } else {
     mesh.add_tag(0, name, ncomps, data);
   }
+}
+
+// The integral over `mesh` of each component of the real vertex tag `name`,
+// summed over the ranks; exact for the linear field the vertex values define.
+std::vector<double> Integrals(Omega_h::Mesh& mesh, const std::string& name)
+{
+  const int ncomps = NumComponents(mesh, name);
+  const int nverts_per_elem = mesh.dim() + 1;
+  const Omega_h::HostRead<Omega_h::Real> tag(
+    mesh.get_array<Omega_h::Real>(0, name));
+  const Omega_h::HostRead<Omega_h::LO> elem_verts(mesh.ask_elem_verts());
+  const Omega_h::HostRead<Omega_h::Real> measures(
+    Omega_h::measure_elements_real(&mesh));
+  const Omega_h::HostRead<Omega_h::I8> owned(mesh.owned(mesh.dim()));
+  std::vector<double> integrals(ncomps, 0.0);
+  for (LO elem = 0; elem < mesh.nelems(); ++elem) {
+    if (!owned[elem]) {
+      continue;
+    }
+    for (int c = 0; c < ncomps; ++c) {
+      double sum = 0;
+      for (int v = 0; v < nverts_per_elem; ++v) {
+        sum += tag[elem_verts[elem * nverts_per_elem + v] * ncomps + c];
+      }
+      integrals[c] += measures[elem] * sum / nverts_per_elem;
+    }
+  }
+  for (auto& integral : integrals) {
+    integral = mesh.comm()->allreduce(integral, OMEGA_H_SUM);
+  }
+  return integrals;
+}
+
+// The measure (area or volume) of `mesh`, summed over the ranks.
+double Measure(Omega_h::Mesh& mesh)
+{
+  const Omega_h::HostRead<Omega_h::Real> measures(
+    Omega_h::measure_elements_real(&mesh));
+  const Omega_h::HostRead<Omega_h::I8> owned(mesh.owned(mesh.dim()));
+  double measure = 0;
+  for (LO elem = 0; elem < mesh.nelems(); ++elem) {
+    if (owned[elem]) {
+      measure += measures[elem];
+    }
+  }
+  return mesh.comm()->allreduce(measure, OMEGA_H_SUM);
+}
+
+// |b - a| relative to |a|, or absolute if a is 0.
+double RelativeDifference(double a, double b)
+{
+  return a == 0 ? std::abs(b - a) : std::abs(b - a) / std::abs(a);
 }
 
 // Spaces and interpolator for fields with one number of components.
@@ -192,8 +246,8 @@ int main(int argc, char** argv)
     const std::vector<std::string> tags{"bed_topography", "temperature",
                                         "basal_friction"};
 
-    // Timed: the setup of geometries and spaces, the creation of the
-    // interpolators, and each transfer.
+    // Timed: the setup (geometries, spaces and interpolators) and each
+    // transfer.
     StepTimer timer(world);
 
     // Geometries and linear Lagrange spaces, exactly as in serial code, one
@@ -214,7 +268,6 @@ int main(int argc, char** argv)
           CreateLagrangeSpace(target_geometry, 1, ncomps, native);
       }
     }
-    timer.Lap("setup");
 
     // Once per interpolator: finds the source element and owning rank of each
     // target DOF holder, and plans the exchange of their values. Target points
@@ -224,7 +277,7 @@ int main(int argc, char** argv)
       transfer.interpolator = CreateInterpolator<Real>(
         transfer.source_space, transfer.target_space, outside);
     }
-    timer.Lap("CreateInterpolator");
+    timer.Lap("setup");
 
     // Every tag reuses the plan made above: Apply only evaluates and
     // exchanges values along it.
@@ -244,6 +297,36 @@ int main(int argc, char** argv)
       WriteTag(target_mesh, interpolated, target);
       source_tags[0].insert(tag);
       target_tags[0].insert(interpolated);
+    }
+
+    // A rough check: interpolation is not conservative, but on meshes of the
+    // same shape the integrals should be close, and closer as the target is
+    // refined. A difference in domain measure shows where the boundaries
+    // differ.
+    const double source_measure = Measure(source_mesh);
+    const double target_measure = Measure(target_mesh);
+    if (world->rank() == 0) {
+      std::printf("measure  source %.6e  target %.6e  relative difference "
+                  "%.2e\n",
+                  source_measure, target_measure,
+                  RelativeDifference(source_measure, target_measure));
+    }
+    for (const auto& tag : tags) {
+      const auto source_integrals = Integrals(source_mesh, tag);
+      const auto target_integrals =
+        Integrals(target_mesh, tag + "_interpolation");
+      for (std::size_t c = 0; c < source_integrals.size(); ++c) {
+        const auto name = source_integrals.size() == 1
+                            ? tag
+                            : tag + "[" + std::to_string(c) + "]";
+        if (world->rank() == 0) {
+          std::printf(
+            "integral %s  source %.6e  target %.6e  relative "
+            "difference %.2e\n",
+            name.c_str(), source_integrals[c], target_integrals[c],
+            RelativeDifference(source_integrals[c], target_integrals[c]));
+        }
+      }
     }
 
     source_tags[dim].insert("owner");
